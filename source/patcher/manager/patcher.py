@@ -5,6 +5,7 @@ import errno
 import mmap
 import shutil
 import struct
+import platform
 import contextlib
 import filecmp
 from packaging.version import Version
@@ -219,11 +220,29 @@ class Arm64ValidatorGate:
         raise GateNotFound("arm64 hasValidAuth gate signature not found (unsupported version?)")
 
 
-MANAGER_GATE_X64 = Gate(
+MANAGER_GATE_X64_LEGACY = Gate(
     rb"\x80\x78\x08\x00\x74.\x48\x8b.\x24.\x48\x89.\x60",
     rb"\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24.\x48\x89.\x60",
     b"\xc6\x40\x08\x01\x90\x90",
     offset=0,
+    desc="hasValidAuth=true (x64)",
+)
+
+# Antigravity 2.43.1 grew the Validate stack frame: the token copy now uses
+# `mov rdx, [rsp+disp32]` followed by `mov [rax+0x60], rdx`. Same bytes in the
+# Windows x64 `language_server.exe` and the Linux x64 SSH server binary
+# (~/.antigravity-hub-server/bin/<version>-x64/language_server).
+MANAGER_GATE_X64_2431 = Gate(
+    rb"\x80\x78\x08\x00\x74.\x48\x8b\x94\x24....\x48\x89\x50\x60",
+    rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x94\x24....\x48\x89\x50\x60",
+    b"\xc6\x40\x08\x01\x90\x90",
+    offset=0,
+    desc="hasValidAuth=true (x64, 2.43.1)",
+)
+
+MANAGER_GATE_X64 = MultiGate(
+    MANAGER_GATE_X64_LEGACY,
+    MANAGER_GATE_X64_2431,
     desc="hasValidAuth=true (x64)",
 )
 
@@ -232,9 +251,9 @@ MANAGER_GATE_ARM64 = Arm64ValidatorGate()
 # Antigravity 2.40+ runs a "unified login" flow that rejects unsupported
 # regions before PersonalAuthValidator.Validate is reached, so the
 # hasValidAuth gate alone is not enough: authclient.unifiedLoginEnabled must
-# return false. Antigravity 2.43.1 arm64 only; the gate is optional so builds
-# without this signature (older versions / other arch) still patch as before.
-# Original entry: Go stack-check prologue; patched: mov w0,#0 ; ret.
+# return false. The gate is optional so builds without this signature (older
+# versions / other arch) still patch as before.
+# arm64 original entry: Go stack-check prologue; patched: mov w0,#0 ; ret.
 UNIFIED_LOGIN_GATE_ARM64 = Gate(
     rb"\x90\x0b\x40\xf9\xff\x63\x30\xeb\x89\x05\x00\x54\xfe\x0f\x1e\xf8"
     rb"\xfd\x83\x1f\xf8\xfd\x23\x00\xd1\xe0\xa3\x00\x39\x60\x13\x01\xb0",
@@ -244,9 +263,33 @@ UNIFIED_LOGIN_GATE_ARM64 = Gate(
     offset=0,
     desc="unifiedLoginEnabled=false (arm64, 2.43.1)",
 )
-UNIFIED_LOGIN_GATE = MultiGate(UNIFIED_LOGIN_GATE_ARM64, desc="unifiedLoginEnabled=false")
 
-MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
+# x64 2.43.1: same Go amd64 stack-check prologue in the Windows exe and the
+# Linux x64 SSH server binary. Patched entry: xor eax,eax ; ret ; nop.
+UNIFIED_LOGIN_GATE_X64 = Gate(
+    rb"\x49\x3b\x66\x10\x76\x6b\x55\x48\x89\xe5\x48\x83\xec\x10\x88\x44\x24\x20",
+    rb"\x31\xc0\xc3\x90\x76\x6b\x55\x48\x89\xe5\x48\x83\xec\x10\x88\x44\x24\x20",
+    b"\x31\xc0\xc3\x90",
+    offset=0,
+    desc="unifiedLoginEnabled=false (x64, 2.43.1)",
+)
+
+# Try the gate for the host CPU architecture first. The arm64 scanner walks
+# every candidate in the whole binary, so on x64 it should not run before the
+# x64 patterns have had a chance to match.
+_IS_ARM64 = platform.machine().lower() in ("arm64", "aarch64")
+
+UNIFIED_LOGIN_GATE = MultiGate(
+    *((UNIFIED_LOGIN_GATE_ARM64, UNIFIED_LOGIN_GATE_X64) if _IS_ARM64
+      else (UNIFIED_LOGIN_GATE_X64, UNIFIED_LOGIN_GATE_ARM64)),
+    desc="unifiedLoginEnabled=false",
+)
+
+MANAGER_GATE = MultiGate(
+    *((MANAGER_GATE_ARM64, MANAGER_GATE_X64) if _IS_ARM64
+      else (MANAGER_GATE_X64, MANAGER_GATE_ARM64)),
+    desc="hasValidAuth=true",
+)
 
 
 class ManagerGateSet:

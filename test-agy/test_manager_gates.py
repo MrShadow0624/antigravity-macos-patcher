@@ -41,6 +41,16 @@ UNIFIED_ARM64_PATCHED = bytes.fromhex(
     "00008052c0035fd689050054fe0f1ef8fd831ff8fd2300d1e0a30039601301b0"
 )
 
+# 2.43.1 x64 (Windows language_server.exe / Linux SSH server language_server):
+# cmp byte [rax+8],0 ; je +0x47 ; mov rdx,[rsp+0x98] ; mov [rax+0x60],rdx
+VALIDATOR_X64_ORIGINAL = bytes.fromhex("807808007447488b94249800000048895060")
+# After replacing the check with mov byte [rax+8],1 ; nop*2
+VALIDATOR_X64_PATCHED = bytes.fromhex("c64008019090488b94249800000048895060")
+# 2.43.1 x64 authclient.unifiedLoginEnabled prologue (first 20 bytes)
+UNIFIED_X64_ORIGINAL = bytes.fromhex("493b6610766b554889e54883ec1088442420")
+# After overwriting the entry with xor eax,eax ; ret ; nop
+UNIFIED_X64_PATCHED = bytes.fromhex("31c0c390766b554889e54883ec1088442420")
+
 
 def _placed(parts, size=512):
     """Build zero-filled data with (offset, bytes) parts placed inside it."""
@@ -162,25 +172,110 @@ class ManagerGateSetTests(unittest.TestCase):
 
 
 @unittest.skipIf(mgr is None, "packaging is not installed: %s" % _IMPORT_ERROR)
+class X64GateTests(unittest.TestCase):
+    def test_detects_2431_original_and_fix(self):
+        data = _placed([(64, VALIDATOR_X64_ORIGINAL)])
+        state, offset, gate = mgr.MANAGER_GATE_X64.resolve(data)
+        self.assertEqual(state, "unpatched")
+        self.assertEqual(offset, 64)
+        self.assertEqual(gate.desc, "hasValidAuth=true (x64, 2.43.1)")
+        self.assertEqual(gate.fix, bytes.fromhex("c64008019090"))
+
+    def test_detects_2431_patched(self):
+        data = _placed([(64, VALIDATOR_X64_PATCHED)])
+        state, offset, _ = mgr.MANAGER_GATE_X64.resolve(data)
+        self.assertEqual(state, "patched")
+        self.assertEqual(offset, 64)
+
+    def test_legacy_x64_gate_still_supported(self):
+        # Older builds keep the disp8 form: mov rax,[rsp+0x18] ; mov [rax+0x60],rbx
+        legacy = bytes.fromhex("807808007412488b44241848895860")
+        state, offset, gate = mgr.MANAGER_GATE_X64.resolve(_placed([(64, legacy)]))
+        self.assertEqual(state, "unpatched")
+        self.assertEqual(offset, 64)
+        self.assertEqual(gate.fix, bytes.fromhex("c64008019090"))
+
+    def test_duplicate_2431_signature_refused(self):
+        data = _placed([(64, VALIDATOR_X64_ORIGINAL), (256, VALIDATOR_X64_ORIGINAL)])
+        with self.assertRaises(mgr.GateAmbiguous):
+            mgr.MANAGER_GATE_X64_2431.resolve(data)
+
+    def test_absent_x64_signature(self):
+        with self.assertRaises(mgr.GateNotFound):
+            mgr.MANAGER_GATE_X64.resolve(bytes(512))
+
+
+@unittest.skipIf(mgr is None, "packaging is not installed: %s" % _IMPORT_ERROR)
+class UnifiedLoginX64GateTests(unittest.TestCase):
+    def test_detects_original_and_fix(self):
+        data = _placed([(100, UNIFIED_X64_ORIGINAL)])
+        state, offset, gate = mgr.UNIFIED_LOGIN_GATE_X64.resolve(data)
+        self.assertEqual(state, "unpatched")
+        self.assertEqual(offset, 100)
+        self.assertEqual(gate.fix, bytes.fromhex("31c0c390"))
+
+    def test_detects_patched(self):
+        data = _placed([(100, UNIFIED_X64_PATCHED)])
+        state, offset, _ = mgr.UNIFIED_LOGIN_GATE_X64.resolve(data)
+        self.assertEqual(state, "patched")
+        self.assertEqual(offset, 100)
+
+    def test_absent_signature(self):
+        with self.assertRaises(mgr.GateNotFound):
+            mgr.UNIFIED_LOGIN_GATE_X64.resolve(bytes(512))
+
+
+@unittest.skipIf(mgr is None, "packaging is not installed: %s" % _IMPORT_ERROR)
+class ManagerGateSetX64Tests(unittest.TestCase):
+    def _data(self, with_unified=True):
+        parts = [(64, VALIDATOR_X64_ORIGINAL)]
+        if with_unified:
+            parts.append((100, UNIFIED_X64_ORIGINAL))
+        return _placed(parts)
+
+    def test_two_gate_plan_round_trip(self):
+        entries = mgr.MANAGER_GATES.resolve(self._data())
+        self.assertEqual(
+            [spec.desc for _, _, spec in entries],
+            ["hasValidAuth=true (x64, 2.43.1)", "unifiedLoginEnabled=false (x64, 2.43.1)"],
+        )
+        self.assertEqual([offset for _, offset, _ in entries], [64, 100])
+        self.assertEqual(mgr.ManagerGateSet.state(entries), "unpatched")
+
+        patched = bytes(apply_patches_to_data(bytearray(self._data()), mgr.ManagerGateSet.pending_edits(entries)))
+        self.assertEqual(patched[64:64 + len(VALIDATOR_X64_PATCHED)], VALIDATOR_X64_PATCHED)
+        self.assertEqual(patched[100:100 + len(UNIFIED_X64_PATCHED)], UNIFIED_X64_PATCHED)
+
+        after = mgr.MANAGER_GATES.resolve(patched)
+        self.assertEqual(mgr.ManagerGateSet.state(after), "patched")
+        self.assertEqual(mgr.ManagerGateSet.pending_edits(after), [])
+
+    def test_optional_unified_gate_absent_on_older_build(self):
+        entries = mgr.MANAGER_GATES.resolve(self._data(with_unified=False))
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(mgr.ManagerGateSet.state(entries), "unpatched")
+
+
+@unittest.skipIf(mgr is None, "packaging is not installed: %s" % _IMPORT_ERROR)
 class RealBinaryIntegrationTests(unittest.TestCase):
-    """Optional check against a real Antigravity 2.43.1 arm64 language_server."""
+    """Optional check against a real Antigravity 2.43.1 language_server (arm64 or x64)."""
 
     @classmethod
     def setUpClass(cls):
         cls.path = os.environ.get("AG_MANAGER_BINARY", "")
         if not cls.path:
-            raise unittest.SkipTest("set AG_MANAGER_BINARY to a 2.43.1 arm64 language_server to run")
+            raise unittest.SkipTest("set AG_MANAGER_BINARY to a 2.43.1 language_server to run")
 
     def test_status_is_known(self):
         state, _ = mgr.get_status(self.path)
-        self.assertIn(state, ("unpatched", "patched"))
+        self.assertIn(state, ("patched", "unpatched"))
 
     def test_scan_finds_both_gates(self):
         with open(self.path, "rb") as f:
             data = f.read()
         entries = mgr.MANAGER_GATES.resolve(data)
         self.assertEqual(len(entries), 2)
-        self.assertIn(mgr.ManagerGateSet.state(entries), ("unpatched", "patched"))
+        self.assertIn(mgr.ManagerGateSet.state(entries), ("patched", "unpatched"))
         offsets = sorted(offset for _, offset, _ in entries)
         self.assertEqual(len(set(offsets)), 2)
 

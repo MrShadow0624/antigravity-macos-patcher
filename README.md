@@ -98,18 +98,36 @@ xattr -dr com.apple.quarantine "/Applications/反重力补丁.app"
 | 目标 | 被修改的文件 | 作用 |
 |---|---|---|
 | **Antigravity IDE** | `…/Antigravity IDE.app/Contents/Resources/app/out/main.js` | 绕过 `isGoogleInternal` 地区判定 |
-| **Antigravity 2.0 桌面版** | `…/Antigravity.app/Contents/Resources/bin/language_server` | 强制 `hasValidAuth = true`；2.40+ 同时关闭 `unifiedLoginEnabled` |
+| **Antigravity 2.0 桌面版** | macOS：`…/Antigravity.app/Contents/Resources/bin/language_server`<br>Windows：`…\resources\bin\language_server.exe`<br>Linux SSH 远程服务：`~/.antigravity-hub-server/bin/<版本>-<架构>/language_server` | 强制 `hasValidAuth = true`；2.40+ 同时关闭 `unifiedLoginEnabled` |
+| **Antigravity CLI** | `agy` / `agy.exe` | 去掉「Eligibility Check」屏与 `Account ineligible` |
+| **VS Code 扩展** | `google.google-antigravity-*/extension.js` + `~/.gemini/bin/antigravity` | 阻止重新下载覆盖 + 关闭 release 频道变更检查 |
 
-### Antigravity 2.43.1（macOS arm64）适配
+### Antigravity 2.43.1（macOS arm64 / Linux x64）适配
 
 Antigravity 2.40+ 的登录流程新增了 `authclient.unifiedLoginEnabled`（unified login），会在 `PersonalAuthValidator.Validate` 之前就拒绝不支持地区的账号，因此只改 `hasValidAuth` 不够。现在桌面版补丁会同时处理两个门控：
 
-- **`hasValidAuth = true`**：arm64 改为寄存器无关的指令扫描（不再写死 `w3/x0`，兼容 2.43.1 的 `w4/x3` 及旧版构建）
-- **`unifiedLoginEnabled = false`**：把函数入口改为直接返回 `false`（可选门控；旧版本/其他架构没有该签名时自动跳过）
+- **`hasValidAuth = true`**：arm64 改为寄存器无关的指令扫描（不再写死 `w3/x0`，兼容 2.43.1 的 `w4/x3` 及旧版构建）；x64 新增 2.43.1 签名（`mov rdx,[rsp+disp32]` 形式，Windows `language_server.exe` 与 Linux SSH 远程服务通用），旧版 x64 签名保留。
+- **`unifiedLoginEnabled = false`**：把函数入口改为直接返回 `false`（可选门控；旧版本/其他架构没有该签名时自动跳过）。arm64 为 `mov w0,#0 ; ret`，x64 为 `xor eax,eax ; ret`。
 
-已实测 **Antigravity 2.43.1 macOS arm64**：两个门控均命中，补丁后 `codesign --verify --deep --strict` 通过、应用可正常启动。Windows / Intel x64 的 2.43.1 签名暂未包含，仍按原有 x64 规则匹配。
-| **Antigravity CLI** | `agy` / `agy.exe` | 去掉「Eligibility Check」屏与 `Account ineligible` |
-| **VS Code 扩展** | `google.google-antigravity-*/extension.js` + `~/.gemini/bin/antigravity` | 阻止重新下载覆盖 + 关闭 release 频道变更检查 |
+已实测 **Antigravity 2.43.1 macOS arm64**：两个门控均命中，补丁后 `codesign --verify --deep --strict` 通过、应用可正常启动。已实测 **Antigravity 2.43.1 Linux x64**（SSH 远程服务二进制）：两个门控均命中，输出与已验证可用的补丁逐字节一致。Windows x64 2.43.1 使用同一组 x64 签名，但本 PR 未在 Windows 上实测。
+
+### SSH 远程主机（Antigravity Server）
+
+桌面版通过 SSH 连接远程主机时，会在远程主机下载并运行 Linux 版 `language_server`（`~/.antigravity-hub-server/bin/<版本>-<架构>/language_server`），登录与地区校验都在远程进程里执行；**只给本机打补丁不会影响远程**。
+
+在能 SSH 到该主机的机器上（macOS / Linux / Windows，需有 OpenSSH）：
+
+```bash
+python3 source/remote_ssh.py status <host>                 # 只扫描，不修改（<host> 可为 ~/.ssh/config 别名）
+python3 source/remote_ssh.py patch  <host> --yes           # 备份、停止远程服务、写补丁并校验
+python3 source/remote_ssh.py patch  <host> --path /path/to/language_server
+```
+
+- 脚本会把远程 `language_server` 以 gzip 流式读回临时目录（约 120 MB）扫描，只把差异字节写回，不需要远程安装 Python。
+- 写入前先保留原版 `language_server.agybak`，停止正在运行的远程服务（已打开的远程窗口会断开），再校验写入后的 SHA-256；不一致会自动从备份还原。
+- 补丁完成后在 Antigravity 里重新连接 / 打开该 SSH 主机，桌面端会自动用已打补丁的二进制重启远程服务。
+- 远程主机随 Antigravity 升级后，新版本目录会重新下载原版服务，需要再执行一次 `patch`。
+- 也可以把本仓库复制到远程主机直接运行：`find_manager_binary()` 会识别 `~/.antigravity-hub-server/bin/*/language_server`（取最新版本），但远程 Python 需能安装 `packaging`。
 
 ---
 
@@ -273,6 +291,14 @@ macOS 也接受直接传 `.app` 路径。
 - Linux/macOS：`/usr/local/bin`、`/usr/bin`、`/opt/antigravity/bin`、`~/.local/bin`、`~/bin`
 
 多份副本时取 mtime 最新的那份。
+
+### `language_server`（Antigravity 2.0 桌面版 / SSH 远程服务）
+
+先看命令行参数 / `11 → 2`，再 `PATH` 中的 `language_server`，最后标准目录：
+
+- macOS：`/Applications/Antigravity.app/Contents/Resources/bin/language_server`
+- Windows：`%LOCALAPPDATA%\Programs\Antigravity\resources\bin\language_server.exe`
+- Linux/WSL（SSH 远程服务）：`~/.antigravity-hub-server/bin/*/language_server`
 
 ### VS Code 扩展
 

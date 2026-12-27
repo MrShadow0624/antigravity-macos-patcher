@@ -102,6 +102,23 @@ def _posix_candidate_roots():
     return [p for p in out if p and os.path.isdir(p)]
 
 
+def find_ssh_server_binaries(home=None):
+    """language_server binaries installed by the desktop app on an SSH host.
+
+    Antigravity's SSH remote bootstrap downloads the Linux server into
+    ``~/.antigravity-hub-server/bin/<version>-<arch>/language_server``. Running
+    this patcher on the remote host (or WSL) needs to find that layout, which
+    is not under an ``*ntigravity*`` app directory.
+    """
+    home = home or os.path.expanduser("~")
+    root = os.path.join(home, ".antigravity-hub-server", "bin")
+    cands = [
+        p for p in glob.glob(os.path.join(root, "*", "language_server"))
+        if os.path.isfile(p)
+    ]
+    return _dedup_newest(cands)
+
+
 def find_manager_binary():
     """Ищет бинарный файл language_server (language_server.exe на Windows)."""
     rel = os.path.join("resources", "bin", "language_server" + (".exe" if os.name == "nt" else ""))
@@ -133,6 +150,8 @@ def find_manager_binary():
             direct = os.path.join(root, rel)
             if os.path.isfile(direct):
                 cands.append(direct)
+        # Linux/WSL: server downloaded by the desktop app for an SSH remote.
+        cands += find_ssh_server_binaries()
                 
     deduped = _dedup_newest(cands)
     return deduped[0] if deduped else ""
